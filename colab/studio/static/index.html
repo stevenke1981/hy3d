@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="hy3d-session-token" content="__HY3D_SESSION_TOKEN__">
+  <title>HY3D 工作台｜生成、綁骨與修復</title>
+  <link rel="stylesheet" href="./static/app.css">
+  <script type="module" src="./static/model-viewer.min.js" id="viewer-module"></script>
+  <script defer src="./static/app.js"></script>
+</head>
+<body>
+  <header class="page-header wrap">
+    <div>
+      <h1>HY3D 工作台</h1>
+      <p>從圖片生成 GLB、綁骨，或修復既有模型。</p>
+    </div>
+    <p class="connection" id="connection" data-state="checking" role="status">
+      <span class="connection-dot" aria-hidden="true"></span>
+      <span id="connection-text">正在連線至 Colab</span>
+    </p>
+  </header>
+
+  <main class="workspace wrap">
+    <form class="panel settings" id="build-form" action="./api/jobs" method="post"
+          enctype="multipart/form-data" aria-labelledby="settings-title">
+      <h2 id="settings-title">生成設定</h2>
+      <fieldset class="form-section">
+        <legend>處理方式</legend>
+        <div class="choices mode-options">
+          <label><input type="radio" name="entry_mode" value="image" checked>圖片生成</label>
+          <label><input type="radio" name="entry_mode" value="rig">一鍵綁骨架</label>
+          <label><input type="radio" name="entry_mode" value="repair" id="repair-mode">一鍵修復</label>
+        </div>
+      </fieldset>
+
+      <div class="image-field" id="image-upload">
+        <label class="dropzone" id="dropzone" for="image">
+          <span class="drop-main">
+            <span class="upload-mark" aria-hidden="true"></span>
+            <span class="drop-copy">
+              <strong id="file-action">選擇或拖曳圖片</strong>
+              <span class="muted" id="upload-limit">PNG、JPEG、WebP · 上限 16 MB</span>
+            </span>
+          </span>
+          <img id="image-preview" alt="已選圖片的縮圖" width="58" height="58" hidden>
+          <input type="file" id="image" name="image" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                 aria-labelledby="file-action" aria-describedby="upload-limit background-help"
+                 aria-invalid="false" required>
+        </label>
+        <p id="image-error" class="field-error" role="alert" hidden></p>
+        <p class="hint" id="background-help">系統會自動去背，帶透明通道的圖片沿用原有去背資訊。</p>
+      </div>
+
+      <div class="image-field" id="model-upload" hidden>
+        <div class="repair-source" id="repair-source" role="status" hidden>
+          <span class="muted">使用工作臺結果</span>
+          <strong id="repair-source-name"></strong>
+        </div>
+        <label class="dropzone" id="model-dropzone" for="model">
+          <span class="drop-main">
+            <span class="upload-mark" aria-hidden="true"></span>
+            <span class="drop-copy">
+              <strong id="model-action">選擇或拖曳 GLB</strong>
+              <span class="muted" id="model-limit">GLB · 上限 32 MB</span>
+            </span>
+          </span>
+          <input type="file" id="model" name="model" accept="model/gltf-binary,.glb"
+                 aria-labelledby="model-action" aria-describedby="model-limit model-help"
+                 aria-invalid="false" required disabled>
+        </label>
+        <p id="model-error" class="field-error" role="alert" hidden></p>
+        <p class="hint" id="model-help">請選擇未綁骨的角色 GLB。</p>
+      </div>
+
+      <div class="field" id="repair-settings" hidden>
+        <label for="repair-provider">修復模式</label>
+        <select id="repair-provider" name="provider" aria-describedby="repair-provider-help">
+          <option value="local">本機修復</option>
+          <option value="openai" disabled>GPT-6.2 Sol 診斷</option>
+        </select>
+        <p class="hint" id="repair-provider-help">在 Colab 的「密鑰」設定 OPENAI_API_KEY，允許筆記本存取後重新啟動工作臺，即可使用 GPT-6.2 Sol。</p>
+      </div>
+
+      <fieldset class="form-section" id="purpose-field">
+        <legend>輸出用途</legend>
+        <div class="choices">
+          <label><input type="radio" name="purpose" value="animation">動畫</label>
+          <label><input type="radio" name="purpose" value="print">3D 列印</label>
+          <label><input type="radio" name="purpose" value="both" checked>兩種</label>
+        </div>
+      </fieldset>
+
+      <div class="form-section">
+        <div class="field" id="steps-field">
+          <div class="field-heading">
+            <label for="steps">推論步數</label>
+            <output id="steps-value" for="steps">30</output>
+          </div>
+          <input id="steps" name="steps" type="range" min="20" max="50" value="30">
+          <div class="range-labels" aria-hidden="true"><span>20</span><span>50</span></div>
+        </div>
+
+        <div class="field-grid" id="shape-fields">
+          <div class="field">
+            <label for="octree">網格解析度</label>
+            <select id="octree" name="octree">
+              <option value="128">128</option>
+              <option value="256" selected>256</option>
+              <option value="384">384（高細節）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="seed">隨機種子</label>
+            <input id="seed" name="seed" type="number" inputmode="numeric" step="1"
+                   placeholder="自動" aria-invalid="false">
+          </div>
+        </div>
+
+        <div class="field-grid animation-fields" id="animation-fields">
+          <div class="field" id="rig-type-field">
+            <label for="rig-type">骨架模板</label>
+            <select id="rig-type" name="rig_type">
+              <option value="humanoid">人形</option>
+              <option value="quadruped">四足（犬貓）</option>
+            </select>
+          </div>
+          <div class="field" id="motion-field">
+            <label for="motion">動畫動作</label>
+            <select id="motion" name="motion">
+              <option value="idle">待機</option>
+              <option value="greeting">揮手</option>
+              <option value="chase">追趕</option>
+              <option value="run">跑</option>
+              <option value="jump">跳</option>
+              <option value="crouch">蹲</option>
+              <option value="lie-down">躺臥</option>
+            </select>
+          </div>
+          <p class="hint" id="rig-type-hint" hidden>四足模板適合犬貓這類體型。</p>
+          <div class="field" id="hair-field">
+            <label for="hair">髮型權重</label>
+            <select id="hair" name="hair">
+              <option value="standard">標準</option>
+              <option value="twin-tails">長雙馬尾</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-grid" id="image-output-fields">
+          <div class="field" id="height-field">
+            <label for="print-height">列印高度（mm）</label>
+            <input type="number" name="print_height_mm" id="print-height" inputmode="numeric"
+                   min="50" max="200" step="1" value="100" aria-invalid="false" required>
+          </div>
+          <label class="toggle" id="pbr-field">
+            <input type="checkbox" id="pbr" name="pbr" value="true" checked>
+            <span>生成 PBR 貼圖</span>
+          </label>
+        </div>
+        <details class="paint-settings" id="paint-fields">
+          <summary>貼圖進階設定</summary>
+          <div class="field-grid">
+            <div class="field">
+              <label for="paint-faces">貼圖目標面數</label>
+              <select id="paint-faces" name="paint_faces">
+                <option value="40000">40,000 面</option>
+                <option value="100000" selected>100,000 面</option>
+                <option value="0">不減面</option>
+              </select>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="matte" name="matte" value="true">
+              <span>霧面校正</span>
+            </label>
+          </div>
+        </details>
+      </div>
+
+      <div class="submission">
+        <button class="primary" id="generate" type="submit">生成並自動綁骨</button>
+        <div class="job-progress" id="job-progress" hidden>
+          <div class="progress-label">
+            <p id="job-stage" role="status">準備上傳</p>
+            <span id="job-percent" aria-hidden="true"></span>
+          </div>
+          <progress id="progress-bar" aria-labelledby="job-stage" max="100"></progress>
+        </div>
+        <p class="job-error" id="job-error" role="alert" hidden></p>
+        <a class="result-link" id="result-link" href="#results-title" hidden>查看預覽與下載</a>
+      </div>
+      <noscript><p class="field-error">請啟用 JavaScript 以送出工作並載入 GLB 預覽。</p></noscript>
+    </form>
+
+    <section class="panel results">
+      <div class="results-heading">
+        <h2 id="results-title" tabindex="-1">3D 預覽</h2>
+        <div class="result-actions">
+          <div class="preview-choices" id="preview-choices" role="group" aria-label="選擇預覽模型" hidden></div>
+          <button class="quiet-button" type="button" id="repair-selected" hidden>修復此 GLB</button>
+        </div>
+      </div>
+
+      <div class="preview-stage">
+        <model-viewer id="viewer" alt="生成的 3D 模型" camera-controls
+                      camera-orbit="0deg 82deg auto" interaction-prompt="none"
+                      touch-action="pan-y" shadow-intensity="0.55" hidden>
+          <div slot="progress-bar" hidden></div>
+        </model-viewer>
+        <div class="preview-message" id="preview-message">
+          <span class="preview-mark" aria-hidden="true">3D</span>
+          <p id="preview-title">等待生成模型</p>
+          <p class="muted" id="preview-help">上傳圖片並開始生成後，模型會顯示在這裡。</p>
+        </div>
+      </div>
+      <div class="viewer-actions" id="viewer-actions" hidden>
+        <button type="button" class="quiet-button" id="animation-toggle" hidden>播放動畫</button>
+        <button type="button" class="quiet-button" id="reset-camera">重設視角</button>
+      </div>
+
+      <section class="repair-summary" id="repair-summary" aria-labelledby="repair-summary-title" hidden>
+        <div class="repair-summary-heading">
+          <h3 id="repair-summary-title">修復結果</h3>
+          <span class="repair-summary-provider" id="repair-summary-provider"></span>
+        </div>
+        <p id="repair-summary-status"></p>
+        <p class="hint" id="repair-summary-detail" hidden></p>
+        <p class="hint" id="repair-summary-fallback" hidden></p>
+        <ul class="repair-warnings" id="repair-warnings" aria-label="診斷注意事項" hidden></ul>
+        <dl class="repair-metrics" id="repair-metrics" hidden></dl>
+      </section>
+
+      <div class="downloads" id="downloads" hidden>
+        <h3>下載檔案</h3>
+        <ul class="file-list" id="file-list" role="list"></ul>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

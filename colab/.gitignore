@@ -1,0 +1,11 @@
+!models.json
+!workflows/hunyuan3d-2.1.json
+
+weights/
+studio-outputs/
+.runtime/
+.env
+.env.*
+*.log
+*.stl
+*.zip
