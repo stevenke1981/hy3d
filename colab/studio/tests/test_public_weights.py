@@ -80,5 +80,5 @@ class PublicWeightsTests(unittest.TestCase):
                 stage_paint=stage_paint,
             ):
                 with self.assertRaisesRegex(LookupError, "staging boundary"):
-                    studio.generate({"id": "paint"}, "fixture", SimpleNamespace(), options)
+                    studio.paint_model({"id": "paint"}, root, root / "mesh.glb", root / "reference.png", options)
             self.assertEqual(order, ["gpu", "download", "stage"])

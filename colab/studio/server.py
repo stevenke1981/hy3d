@@ -14,6 +14,7 @@ import shutil
 import socket
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
@@ -30,8 +31,11 @@ from comfy_runtime import generate_shape, install_comfy, stage_checkpoint, start
 from comfy_runtime import validate_glb
 from paint_runtime import require_paint_gpu, run_paint, stage_paint
 from studio import glb_repair
+from studio.checkpoints import Checkpoints
+from studio.export_check import inspect_exports
 from studio.matte import make_matte
 from studio.openai_repair import MODEL as OPENAI_MODEL, OpenAIRepairError, request_plan
+from studio.preflight import DISCONNECTED, RECONNECT_DRIVE, read_gpu, require_drive_mount, resources
 from weights import prepare_models
 
 LOG = logging.getLogger(__name__)
@@ -42,7 +46,7 @@ MODEL_LIMIT = 32 * 1024**2
 REPAIR_LIMIT = glb_repair.MAX_GLB_BYTES
 MAX_PIXELS = 16_000_000
 ASSETS = {"app.css", "app.js", "model-viewer.min.js"}
-MIMES = {".glb": "model/gltf-binary", ".stl": "model/stl", ".json": "application/json"}
+MIMES = {".glb": "model/gltf-binary", ".stl": "model/stl", ".json": "application/json", ".png": "image/png"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,7 @@ class Settings:
     pbr: bool
     paint_faces: int
     matte: bool
+    preset: str = "custom"
 
 
 def read_settings(fields: MultiDictProxy) -> Settings:
@@ -77,6 +82,7 @@ def read_settings(fields: MultiDictProxy) -> Settings:
         return amount
 
     purpose = choose("purpose", ("animation", "print", "both"), "both")
+    preset = choose("preset", ("custom", "anime"), "custom")
     pbr = choose("pbr", ("false", "true"), "false") == "true"
     seed = number("seed", 0, 2**32-1, 0) if fields.get("seed") else secrets.randbits(32)
     rig_type = choose("rig_type", ("humanoid", "quadruped"), "humanoid")
@@ -85,15 +91,23 @@ def read_settings(fields: MultiDictProxy) -> Settings:
         motions += ("greeting",)
     return Settings(
         purpose, number("steps", 20, 50, 30),
-        int(choose("octree", ("128", "256", "384"), "256")), seed,
+        int(choose("octree", ("128", "256", "384"), "384" if preset == "anime" else "256")), seed,
         number("print_height_mm", 50, 200, 100),
         choose("motion", motions, "idle"),
         choose("hair", ("standard", "twin-tails"), "standard"),
         rig_type,
         pbr and purpose != "print",
         int(choose("paint_faces", ("0", "40000", "100000"), "100000")),
-        choose("matte", ("false", "true"), "false") == "true",
+        choose("matte", ("false", "true"), "true" if preset == "anime" else "false") == "true",
+        preset,
     )
+
+
+def restore_settings(metadata: dict) -> Settings:
+    if metadata.keys() != Settings.__dataclass_fields__.keys():
+        raise ValueError("工作設定與此版本不相容，請重新上傳原始檔。")
+    fields = {key: str(value).lower() if type(value) is bool else str(value) for key, value in metadata.items()}
+    return read_settings(fields)
 
 
 def read_image(payload: bytes) -> Image.Image:
@@ -134,20 +148,21 @@ def read_model(payload: bytes) -> bytes:
     return payload
 
 
-def verified_copy(source: Path, dest: Path) -> None:
-    def sha(path):
-        with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").digest()
+def file_digest(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
 
+
+def verified_copy(source: Path, dest: Path) -> None:
     shutil.copyfile(source, dest)
-    if sha(source) != sha(dest):
+    if file_digest(source) != file_digest(dest):
         raise OSError(f"儲存後的檔案校驗不符。{source.name}")
 
 
 class Studio:
     def __init__(
         self, work: Path, weights: Path, output: Path, blender: Path, mask: Path,
-        *, openai_key: str = "",
+        *, openai_key: str = "", drive_free_bytes: int | None = None,
     ):
         self.work = work
         self.weights = weights
@@ -155,18 +170,17 @@ class Studio:
         self.blender = blender
         self.mask = mask
         self.openai_key = openai_key
+        self.drive_free_bytes = drive_free_bytes
         self.jobs: dict[str, dict[str, Any]] = {}
         self.worker = asyncio.Semaphore(1)
         self.inference: ort.InferenceSession | None = None
+        require_drive_mount(self.output)
         self.jobs_dir = self.work / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.output.mkdir(parents=True, exist_ok=True)
+        self.checkpoints = Checkpoints(self.output / ".in-progress")
         self.token = secrets.token_urlsafe(32)
-        self.gpu = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            text=True,
-            timeout=15,
-        ).splitlines()[0].strip()
+        self.gpu = read_gpu()["name"] or "CPU"
         self.manifest = json.loads((ROOT / "models.json").read_text(encoding="utf-8"))
         self.tasks: set[asyncio.Task] = set()
 
@@ -186,9 +200,12 @@ class Studio:
             raise ValueError("圖中沒有可生成的前景。請換一張背景乾淨的單體圖。")
         square_reference(image).save(image_path)
 
-    def check_submission(self, request: web.Request, limit: int) -> web.Response | None:
+    def has_token(self, request: web.Request) -> bool:
         token = request.headers.get("X-HY3D-Token", "")
-        if not secrets.compare_digest(token.encode("utf-8"), self.token.encode("ascii")):
+        return secrets.compare_digest(token.encode("utf-8"), self.token.encode("ascii"))
+
+    def check_submission(self, request: web.Request, limit: int) -> web.Response | None:
+        if not self.has_token(request):
             return web.json_response({"error": "工作臺連線已更新，請重新整理頁面。"}, status=403)
         if request.content_type != "multipart/form-data":
             return web.json_response({"error": "請使用工作臺的上傳表單。"}, status=415)
@@ -201,10 +218,12 @@ class Studio:
     def queue_has_space(self) -> bool:
         return sum(job["status"] in ("queued", "running") for job in self.jobs.values()) < 4
 
-    def enqueue(self, mode, stage, worker, *args) -> web.Response:
+    def enqueue(self, mode, stage, worker, *args, identifier=None) -> web.Response:
         if not self.queue_has_space():
             return web.json_response({"error": "已有 4 件工作在執行或排隊，請稍候。"}, status=429)
-        identifier = uuid4().hex
+        identifier = identifier or uuid4().hex
+        if self.jobs.get(identifier, {}).get("status") in ("queued", "running"):
+            return web.json_response({"error": "這件工作已在本次執行階段排隊。"}, status=409)
         job = {
             "id": identifier, "mode": mode, "status": "queued", "stage": stage,
             "progress": 0, "error": None, "files": [], "preview_url": None,
@@ -233,17 +252,94 @@ class Studio:
                 raise ValueError("請上傳一張圖片或一個未綁骨 GLB。")
             uploaded = files[0]
             if models:
-                data = await asyncio.to_thread(read_model, uploaded.file.read(MODEL_LIMIT + 1))
+                payload = await asyncio.to_thread(uploaded.file.read, MODEL_LIMIT + 1)
+                await asyncio.to_thread(read_model, payload)
                 opts = replace(opts, purpose="animation", pbr=False, matte=False)
             else:
-                data = await asyncio.to_thread(read_image, uploaded.file.read(LIMIT + 1))
+                payload = await asyncio.to_thread(uploaded.file.read, LIMIT + 1)
+                await asyncio.to_thread(read_image, payload)
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "單張圖片上限 16 MB，GLB 上限 32 MB。"}, status=413)
         except (ValueError, TypeError) as error:
             return web.json_response({"error": str(error)}, status=400)
 
         mode, stage = ("rig", "等待綁骨") if models else ("generate", "等待 GPU")
-        return self.enqueue(mode, stage, self.generate, self.slug(uploaded.filename or ""), data, opts)
+        input_name = "input.glb" if models else "input-image"
+        return self.enqueue(
+            mode, stage, self.generate, self.slug(uploaded.filename or ""), payload, opts, input_name,
+        )
+
+    def available_resources(self, *, need_shape: bool, need_paint: bool) -> dict:
+        return resources(
+            self.manifest, self.weights, self.output, need_shape=need_shape, need_paint=need_paint,
+            account_free_bytes=self.drive_free_bytes,
+        )
+
+    def require_resources(self, *, need_shape: bool, need_paint: bool) -> None:
+        result = self.available_resources(need_shape=need_shape, need_paint=need_paint)
+        if not result["allowed"]:
+            raise ValueError(" ".join(result["blocking"]))
+
+    async def preflight(self, request: web.Request) -> web.Response:
+        if not self.has_token(request):
+            raise web.HTTPForbidden()
+        mode = request.query.get("mode", "generate")
+        purpose = request.query.get("purpose", "both")
+        pbr = request.query.get("pbr", "false")
+        if mode not in ("generate", "rig", "repair") or purpose not in ("animation", "print", "both") or pbr not in (
+            "true", "false",
+        ):
+            return web.json_response({"error": "預檢選項無法辨識。"}, status=400)
+        result = await asyncio.to_thread(
+            self.available_resources, need_shape=mode == "generate",
+            need_paint=mode == "generate" and purpose != "print" and pbr == "true",
+        )
+        return web.json_response(result)
+
+    async def resumable(self, request: web.Request) -> web.Response:
+        if not self.has_token(request):
+            raise web.HTTPForbidden()
+        require_drive_mount(self.output)
+        jobs = []
+        for record in await asyncio.to_thread(self.checkpoints.pending, limit=None):
+            identifier = record["id"]
+            status = self.jobs.get(identifier, {}).get("status")
+            if status in ("queued", "running", "complete") or (self.output / identifier).is_dir():
+                continue
+            try:
+                settings = restore_settings(record["settings"])
+            except (ValueError, AttributeError):
+                continue
+            jobs.append({
+                "id": identifier, "name": record["name"], "stage": record["stage"],
+                "updated_at": record["updated_at"], "purpose": settings.purpose, "preset": settings.preset,
+                "kind": "generate" if record["input_name"] == "input-image" else "rig",
+            })
+            if len(jobs) == 20:
+                break
+        return web.json_response({"jobs": jobs})
+
+    async def resume(self, request: web.Request) -> web.Response:
+        if not self.has_token(request):
+            raise web.HTTPForbidden()
+        identifier = request.match_info["job_id"]
+        if not re.fullmatch(r"[0-9a-f]{32}", identifier):
+            raise web.HTTPNotFound()
+        require_drive_mount(self.output)
+        if (self.output / identifier).is_dir():
+            return web.json_response({"error": "這件工作已完成，可在 Drive 取得匯出檔。"}, status=409)
+        try:
+            record = await asyncio.to_thread(self.checkpoints.describe, identifier)
+            options = restore_settings(record["settings"])
+        except FileNotFoundError:
+            raise web.HTTPNotFound() from None
+        except (ValueError, TypeError, AttributeError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+        mode = "generate" if record["input_name"] == "input-image" else "rig"
+        return self.enqueue(
+            mode, "等待從 Drive 續跑", self.generate, record["name"], None, options, record["input_name"],
+            identifier=identifier,
+        )
 
     async def submit_repair(self, request: web.Request) -> web.Response:
         if (rejection := self.check_submission(request, REPAIR_LIMIT)) is not None:
@@ -271,8 +367,8 @@ class Studio:
                     for file in source["files"]
                 ):
                     raise ValueError("找不到可修復的 GLB。請重新上傳模型。")
-                data = self.jobs_dir / source_id / "generated" / name
-                if not data.is_file() or data.stat().st_size > REPAIR_LIMIT:
+                data = self.published_file(source_id, name)
+                if data is None or data.stat().st_size > REPAIR_LIMIT:
                     raise ValueError("先前的 GLB 已移除或超過 64 MB。")
                 filename = name
             else:
@@ -288,8 +384,14 @@ class Studio:
             try:
                 await asyncio.to_thread(worker, job, *args)
             except Exception as error:
-                LOG.exception("Failed job %s", job["id"])
-                if job["mode"] == "repair":
+                if isinstance(error, ValueError):
+                    LOG.info("Job %s could not continue: %s", job["id"], error)
+                else:
+                    LOG.exception("Failed job %s", job["id"])
+                if isinstance(error, OSError) and error.errno in DISCONNECTED:
+                    stage = "暫時無法連線至 Drive"
+                    message = RECONNECT_DRIVE
+                elif job["mode"] == "repair":
                     stage = "修復失敗"
                     message = "修復未完成。請查看筆記本中的錯誤紀錄。"
                 else:
@@ -302,6 +404,7 @@ class Studio:
 
     def repair_model(self, job, slug: str, source: bytes | Path, provider: str):
         job.update(status="running", stage="檢查 GLB 網格", progress=15)
+        self.require_resources(need_shape=False, need_paint=False)
         original = source.read_bytes() if isinstance(source, Path) else source
         analysis = glb_repair.analyze(original)
         operations = tuple(analysis.available_operations)
@@ -385,40 +488,37 @@ class Studio:
         validate_glb(geometry)
         return geometry, reference
 
-    def generate(self, job, slug: str, data: Image.Image | bytes, settings: Settings):
-        identifier = job["id"]
-        folder = self.jobs_dir / identifier
-        folder.mkdir()
-        if isinstance(data, bytes):
-            job.update(status="running", stage="讀取既有網格", progress=20)
-            source = folder / "source.glb"
-            source.write_bytes(data)
-            validate_glb(source)
-            facing = "auto"
-        else:
-            source, reference = self.generate_shape(job, folder, data, settings)
-            facing = "-y" if settings.rig_type == "humanoid" else "auto"
-        if settings.pbr:
-            require_paint_gpu()
-            job.update(stage="準備 PBR 權重", progress=50)
-            prepare_models(self.manifest, self.weights, self.work / "downloads", ("paint",))
-            models = self.work / "pbr-work" / "paint-models"
-            stage_paint(self.manifest, self.weights, models)
-            job.update(stage="合成與烘焙 PBR 貼圖", progress=55)
-            textured = folder / "textured.glb"
-            run_paint(reference, source, models, textured, self.work / "pbr-work" / "paint",
-                      partitioned_uv=True, target_faces=settings.paint_faces)
-            from character_pipeline.inspect_pbr_glb import inspect
-            inspect(textured)
-            source = textured
-            if settings.matte:
-                source = folder / "textured-matte.glb"
-                make_matte(textured, source)
+    def keep_stage(self, identifier, stage, attempt, directory, names):
+        require_drive_mount(self.output)
+        if self.checkpoints.save(identifier, stage, {name: directory / name for name in names}):
+            return directory
+        saved = attempt / f"verified-{stage}"
+        if not self.checkpoints.restore(identifier, stage, tuple(names), saved):
+            raise ValueError("儲存的階段資料無法通過校驗。")
+        return saved
 
+    def paint_model(self, job, folder: Path, source: Path, reference: Path, settings: Settings) -> None:
+        require_paint_gpu()
+        job.update(stage="準備 PBR 權重", progress=50)
+        prepare_models(self.manifest, self.weights, self.work / "downloads", ("paint",))
+        models = self.work / "pbr-work" / "paint-models"
+        stage_paint(self.manifest, self.weights, models)
+        job.update(stage="合成與烘焙 PBR 貼圖", progress=55)
+        output = folder / "paint.glb"
+        textured = folder / "paint-native.glb" if settings.matte else output
+        run_paint(reference, source, models, textured, self.work / "pbr-work" / "paint",
+                  partitioned_uv=True, target_faces=settings.paint_faces)
+        from character_pipeline.inspect_pbr_glb import inspect
+        inspect(textured)
+        if settings.matte:
+            make_matte(textured, output)
+        validate_glb(output)
+
+    def export_character(self, job, slug, attempt, source, settings, facing, targets) -> Path:
         job.update(stage="製作與驗證 GLB", progress=80)
-        generated = folder / "generated"
+        generated = attempt / "generated"
         args = [
-            str(self.blender), "--background", "--factory-startup", "--threads", "4",
+            str(self.blender), "--background", "--factory-startup", "--disable-autoexec", "--threads", "4",
             "--python-exit-code", "1", "--python", str(ROOT / "character_pipeline/process_character.py"),
             "--", "--input", str(source), "--output-dir", str(generated),
             "--name", slug, f"--facing={facing}", "--motion", settings.motion,
@@ -429,13 +529,19 @@ class Studio:
             args.extend(["--twin-tails", "--motion-scale", "0.75"])
         if settings.pbr and not settings.matte:
             args.append("--require-pbr")
-        with (folder / "blender.log").open("w", encoding="utf-8") as log:
+        with (attempt.parent / "blender.log").open("w", encoding="utf-8") as log:
             subprocess.run(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=480, check=True)
-        validation = generated / f"{slug}-validation.json"
-        report = json.loads(validation.read_text(encoding="utf-8"))
+        report = json.loads((generated / f"{slug}-validation.json").read_text(encoding="utf-8"))
         if report.get("mechanical_validation") != "PASS":
             raise RuntimeError("Blender GLB 回讀未通過")
+        job.update(stage="檢查網格並產生正面、側面與頭部預覽", progress=87)
+        inspect_exports(self.blender, generated, slug, settings.purpose, settings.rig_type)
+        _, supplemental = self.export_quality(generated, slug)
+        names = [name for _, name, _ in targets + supplemental]
+        return self.keep_stage(job["id"], "export", attempt, generated, names)
 
+    @staticmethod
+    def export_targets(slug, settings):
         targets = []
         if settings.purpose in ("animation", "both"):
             targets.append(("animation", f"{slug}-animated.glb", "動畫 GLB"))
@@ -444,19 +550,104 @@ class Studio:
                 ("print", f"{slug}-print.glb", "列印 GLB"),
                 ("stl", f"{slug}-print.stl", "列印 STL"),
             ])
-        targets.append(("report", validation.name, "驗證結果 JSON"))
-        files = self.publish(job, generated, targets, {**settings.__dict__, "id": identifier, "gpu": self.gpu})
+        targets.append(("report", f"{slug}-validation.json", "驗證結果 JSON"))
+        return targets
+
+    @staticmethod
+    def export_quality(generated, slug):
+        name = f"{slug}-export-check.json"
+        quality = json.loads((generated / name).read_text(encoding="utf-8"))
+        targets = [("quality-report", name, "匯出檢查 JSON")]
+        expected = {"front": "正面", "side": "側面", "face": "頭部近照"}
+        views = []
+        for view in quality["views"]:
+            kind = view["kind"]
+            if kind in expected and view["name"] == f"{slug}-{kind}.png":
+                views.append({"kind": kind, "label": expected[kind], "name": view["name"]})
+                targets.append(("quality-preview", view["name"], expected[kind]))
+        quality.update(views=views, report_name=name)
+        return quality, targets
+
+    def prepare_source(self, job, attempt, settings, input_name, *, prechecked):
+        identifier = job["id"]
+        shaped = attempt / "shape"
+        painted = attempt / "paint"
+        pbr_ready = settings.pbr and self.checkpoints.restore(identifier, "paint", ("paint.glb",), painted)
+        if pbr_ready:
+            self.require_resources(need_shape=False, need_paint=False)
+            job.update(stage="沿用已完成的 PBR 貼圖", progress=65)
+            return painted / "paint.glb"
+
+        image = input_name == "input-image"
+        shape_names = ("geometry.glb", "reference.png")
+        shape_ready = image and self.checkpoints.restore(identifier, "shape", shape_names, shaped)
+        if not prechecked:
+            self.require_resources(need_shape=image and not shape_ready, need_paint=settings.pbr)
+        if not shape_ready:
+            original = attempt / "original"
+            if not self.checkpoints.restore(identifier, "input", (input_name,), original):
+                raise ValueError("儲存的原始檔無法通過校驗，請重新上傳。")
+            source = original / input_name
+            if not image:
+                validate_glb(source)
+                return source
+            shaped.mkdir(exist_ok=True)
+            self.generate_shape(job, shaped, read_image(source.read_bytes()), settings)
+            shaped = self.keep_stage(identifier, "shape", attempt, shaped, shape_names)
+        else:
+            job.update(stage="沿用已完成的幾何網格", progress=40)
+
+        source = shaped / "geometry.glb"
+        if settings.pbr:
+            painted.mkdir(exist_ok=True)
+            self.paint_model(job, painted, source, shaped / "reference.png", settings)
+            painted = self.keep_stage(identifier, "paint", attempt, painted, ("paint.glb",))
+            source = painted / "paint.glb"
+        return source
+
+    def generate(self, job, slug: str, payload: bytes | None, settings: Settings, input_name: str):
+        identifier = job["id"]
+        image = input_name == "input-image"
+        facing = "-y" if image and settings.rig_type == "humanoid" else "auto"
+        job.update(status="running", stage="預檢資源與階段檔", progress=5)
+        if payload is not None:
+            self.require_resources(need_shape=image, need_paint=settings.pbr)
+            self.checkpoints.create(identifier, slug, settings.__dict__, input_name, payload)
+        folder = self.jobs_dir / identifier
+        folder.mkdir(exist_ok=True)
+        with TemporaryDirectory(prefix="attempt-", dir=folder, ignore_cleanup_errors=True) as scratch:
+            attempt = Path(scratch)
+            targets = self.export_targets(slug, settings)
+            generated = attempt / "restored-export"
+            required = tuple(name for _, name, _ in targets) + (f"{slug}-export-check.json",)
+            if self.checkpoints.restore(identifier, "export", required, generated):
+                job.update(stage="沿用已完成的匯出與檢查", progress=90)
+                self.require_resources(need_shape=False, need_paint=False)
+            else:
+                source = self.prepare_source(job, attempt, settings, input_name, prechecked=payload is not None)
+                generated = self.export_character(job, slug, attempt, source, settings, facing, targets)
+            report = json.loads((generated / f"{slug}-validation.json").read_text(encoding="utf-8"))
+            quality, supplemental = self.export_quality(generated, slug)
+            files = self.publish(job, generated, targets + supplemental, {
+                **settings.__dict__, "id": identifier, "gpu": self.gpu,
+            })
+        preview_urls = {item["name"]: item["url"] for item in files}
+        for view in quality["views"]:
+            view["url"] = preview_urls[view["name"]]
         job.update(
             status="complete", stage="生成完成，已存入 Drive",
             progress=100, files=files, preview_url=files[0]["url"],
             looping=(report.get("animation") or {}).get("looping", True),
+            quality=quality,
         )
 
     def publish(self, job, generated, targets, settings=None):
         identifier = job["id"]
         job.update(stage="存入 Google Drive", progress=95)
-        staging = self.output / (identifier + ".partial")
+        require_drive_mount(self.output)
+        staging = self.output / (identifier + ".partial-" + uuid4().hex)
         staging.mkdir()
+        destination = self.output / identifier
         try:
             for _, name, _ in targets:
                 verified_copy(generated / name, staging / name)
@@ -464,11 +655,19 @@ class Studio:
                 (staging / "request.json").write_text(
                     json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
                 )
-            staging.rename(self.output / identifier)
-        except BaseException:
-            if staging.resolve().parent == self.output.resolve():
+            try:
+                staging.rename(destination)
+            except OSError:
+                if not destination.is_dir() or any(
+                    not (destination / name).is_file()
+                    or (destination / name).stat().st_size != (staging / name).stat().st_size
+                    or file_digest(destination / name) != file_digest(staging / name)
+                    for _, name, _ in targets
+                ):
+                    raise
+        finally:
+            if staging.exists() and staging.resolve().parent == self.output.resolve():
                 shutil.rmtree(staging, ignore_errors=True)
-            raise
 
         return [
             {"kind": kind, "label": label, "url": f"./api/jobs/{identifier}/files/{name}",
@@ -482,20 +681,41 @@ class Studio:
             return web.json_response({"error": "此執行階段找不到該工作。"}, status=404)
         return web.json_response(job.copy())
 
+    def published_file(self, identifier: str, name: str) -> Path | None:
+        folder = self.output / identifier
+        path = folder / name
+        try:
+            directory = folder.resolve(strict=True)
+            actual = path.resolve(strict=True)
+            if (directory != self.output.resolve() / identifier or actual != directory / name
+                    or folder.is_symlink() or path.is_symlink() or not actual.is_file()):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return actual
+
     async def job_file(self, request: web.Request) -> web.StreamResponse:
         id_ = request.match_info["job_id"]
         job = self.jobs.get(id_)
         name = request.match_info["name"]
         if not job or not any(file["name"] == name for file in job["files"]):
             raise web.HTTPNotFound()
-        path = self.jobs_dir / id_ / "generated" / name
+        path = self.published_file(id_, name)
+        if path is None:
+            raise web.HTTPNotFound()
         return web.FileResponse(path, headers={"Content-Type": MIMES[path.suffix]})
 
 
 def create_app(studio: Studio) -> web.Application:
     @web.middleware
     async def protect_headers(request, handler):
-        response = await handler(request)
+        try:
+            response = await handler(request)
+        except OSError as error:
+            if error.errno not in DISCONNECTED or not request.path.startswith("/api/"):
+                raise
+            LOG.warning("Drive unavailable for %s: %s", request.path, error)
+            response = web.json_response({"error": RECONNECT_DRIVE}, status=503)
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -523,7 +743,10 @@ def create_app(studio: Studio) -> web.Application:
         web.get("/", index),
         web.get("/static/{asset}", static),
         web.get("/api/health", health),
+        web.get("/api/preflight", studio.preflight),
+        web.get("/api/resumable", studio.resumable),
         web.post("/api/jobs", studio.submit),
+        web.post("/api/jobs/{job_id}/resume", studio.resume),
         web.post("/api/repairs", studio.submit_repair),
         web.get("/api/jobs/{job_id}", studio.job_status),
         web.get("/api/jobs/{job_id}/files/{name}", studio.job_file),
@@ -536,12 +759,16 @@ def main() -> None:
     for argument in ("work", "weights", "output", "blender", "mask"):
         parser.add_argument(f"--{argument}", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8237)
+    parser.add_argument("--drive-free-bytes", type=int)
     args = parser.parse_args()
+    if args.drive_free_bytes is not None and args.drive_free_bytes < 0:
+        parser.error("--drive-free-bytes must be non-negative")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     studio = Studio(
         args.work.resolve(), args.weights.resolve(), args.output.resolve(),
         args.blender.resolve(strict=True), args.mask.resolve(strict=True),
         openai_key=os.environ.pop("OPENAI_API_KEY", "").strip(),
+        drive_free_bytes=args.drive_free_bytes,
     )
     web.run_app(create_app(studio), host="127.0.0.1", port=args.port, access_log=None)
 

@@ -15,12 +15,14 @@ FOLDER_NAME = "HY3D-Colab"
 STUDIO_SOURCES = (
     "comfy_runtime.py", "weights.py", "paint_runtime.py", "models.json",
     "studio/bootstrap.py", "studio/server.py", "studio/glb_repair.py",
+    "studio/checkpoints.py", "studio/export_check.py", "studio/preflight.py",
     "studio/matte.py", "studio/openai_repair.py",
     "studio/static/index.html", "studio/static/app.css", "studio/static/app.js",
     "studio/static/model-viewer.min.js", "studio/static/model-viewer-LICENSE.txt",
     "character_pipeline/prepare_reference.py", "character_pipeline/inspect_pbr_glb.py",
     "character_pipeline/process_character.py", "character_pipeline/humanoid_motion.py",
     "character_pipeline/quadruped.py", "character_pipeline/xatlas_split_uv.py",
+    "character_pipeline/render_export_check.py",
 )
 
 
@@ -317,9 +319,12 @@ def studio_cells(revision: str | None = None) -> list[dict[str, Any]]:
     startup = """
         # @title 啟動 HY3D 角色工作臺
         drive_folder = "HY3D-Colab" # @param {type:"string"}
+        # 選填 Drive 帳號的實際剩餘容量（GB）。-1 代表未知。
+        drive_account_free_gb = -1 # @param {type:"number"}
 
         from hashlib import sha256
         from io import BytesIO
+        from math import isfinite
         from pathlib import Path
         from urllib.request import urlopen
         from zipfile import ZipFile
@@ -329,6 +334,9 @@ def studio_cells(revision: str | None = None) -> list[dict[str, Any]]:
         drive_folder = drive_folder.strip()
         if drive_folder in {"", ".", ".."} or "/" in drive_folder or chr(92) in drive_folder:
             raise ValueError("請輸入 MyDrive 下的一個資料夾名稱。")
+        if not isfinite(drive_account_free_gb) or (drive_account_free_gb < 0 and drive_account_free_gb != -1):
+            raise ValueError("剩餘容量請填入非負數，或使用 -1 代表未知。")
+        account_free = None if drive_account_free_gb == -1 else round(drive_account_free_gb * 10**9)
         drive.mount("/content/drive", timeout_ms=240000)
         project = Path("/content/drive/MyDrive") / drive_folder
         workspace = Path("/content/hy3d-studio")
@@ -366,7 +374,9 @@ __STUDIO_SOURCE_FILES__
         if str(bundle) not in sys.path:
             sys.path.insert(0, str(bundle))
         from studio.bootstrap import start_studio, stop_studio
-        studio_process = start_studio(workspace, project / "weights", project / "studio-outputs")
+        studio_process = start_studio(
+            workspace, project / "weights", project / "studio-outputs", drive_free_bytes=account_free,
+        )
         output.serve_kernel_port_as_iframe(8237, height=860, cache_in_notebook=False)
         """
     startup = startup.replace("__STUDIO_SOURCE_REVISION__", revision)
@@ -380,6 +390,8 @@ __STUDIO_SOURCE_FILES__
         首次啟動會下載及驗證公開專案中固定版本的工作臺程式，準備 ComfyUI、去背模型及 Blender 5.2.1。第一次生成才下載所選模型的權重，之後使用自己的 Drive 快取。啟用 PBR 需要至少 21 GiB 可用顯存。列印輸出附上可給切片軟體匯入的 STL。
 
         「一鍵修復」接受 64 MB 內的 GLB，也可以修復工作臺剛生成的模型。若要使用 GPT‑6.2 Sol，在 Colab 左側「密鑰」設定 `OPENAI_API_KEY`，授權此筆記本存取後再執行啟動格。
+
+        送出前可查看顯存與 Drive 空間。若從相同 Drive 資料夾重新啟動，前端會列出可續跑的工作。動漫角色預設提供細緻網格及霧面造型，輸出附正面、側面與頭部近照及網格檢查結果。
         """),
         code(startup),
         code("""
