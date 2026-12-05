@@ -18,9 +18,14 @@ const animationToggle = byId("animation-toggle");
 const previewChoices = byId("preview-choices");
 const repairProvider = byId("repair-provider");
 const repairSelected = byId("repair-selected");
+const preset = byId("preset");
+const preflight = byId("preflight");
+const resumeList = byId("resume-list");
 const apiBase = new URL("./api/", document.baseURI);
 const token = document.querySelector('meta[name="hy3d-session-token"]').content;
+const sessionHeaders = { "X-HY3D-Token": token };
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const preflightMaxAge = 30_000;
 
 const imageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
 const stageNames = {
@@ -56,6 +61,11 @@ let activePreview = null;
 let previewTimer = null;
 let previewFinished = false;
 let viewerUnavailable = false;
+let resourceSnapshot = null;
+let resourceRequest = null;
+let resourceExpiry = null;
+let resumeListRequest = 0;
+let resuming = false;
 
 function setText(element, text) {
   if (element.textContent !== text) element.textContent = text;
@@ -153,6 +163,21 @@ function formatBytes(bytes) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(0) + " KB";
   return (bytes / 1024 ** 2).toFixed(1) + " MB";
+}
+
+function spaceGb(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "未回報";
+  return (bytes / 10 ** 9).toLocaleString("zh-TW", { maximumFractionDigits: 2 }) + " GB";
+}
+
+function displayNotices(list, notices) {
+  list.replaceChildren();
+  for (const notice of notices) {
+    const item = document.createElement("li");
+    item.textContent = notice;
+    list.append(item);
+  }
+  list.hidden = !notices.length;
 }
 
 function readImage() {
@@ -295,6 +320,100 @@ function purpose() {
     form.querySelector('input[name="purpose"]:checked').value;
 }
 
+function resourceQuery() {
+  const mode = entryMode() === "image" ? "generate" : entryMode();
+  const output = mode === "generate" ? purpose() : "animation";
+  return new URLSearchParams({
+    mode, purpose: output, pbr: String(mode === "generate" && output !== "print" && pbr.checked),
+  }).toString();
+}
+
+function hasResourceBlock() {
+  return resourceSnapshot?.result.allowed === false && resourceSnapshot.query === resourceQuery() &&
+    Date.now() - resourceSnapshot.checkedAt < preflightMaxAge;
+}
+
+function syncActions() {
+  generate.disabled = busy || hasResourceBlock();
+  for (const button of resumeList.querySelectorAll("button")) button.disabled = busy;
+  byId("resume-refresh").disabled = busy;
+}
+
+function showResourceReport(result) {
+  const { gpu, drive, allowed } = result;
+  const gib = (mib) => (mib / 1024).toLocaleString("zh-TW", { maximumFractionDigits: 1 });
+  const memory = Number.isFinite(gpu?.free_mib) ? gib(gpu.free_mib) + " GiB" : "未回報";
+  setText(byId("preflight-gpu"), memory);
+  setText(byId("preflight-drive"), spaceGb(drive?.free_bytes));
+  const weights = drive?.missing_weights_bytes;
+  const needed = Number.isFinite(weights) && weights > 0 ? "（含權重 " + spaceGb(weights) + "）" : "";
+  setText(byId("preflight-space"), spaceGb(drive?.required_bytes) + needed);
+  byId("preflight-facts").hidden = false;
+
+  const notices = [
+    ...(Array.isArray(result.blocking) ? result.blocking : []),
+    ...(Array.isArray(result.warnings) ? result.warnings : []),
+    ...(Array.isArray(result.checks) ? result.checks
+      .filter((check) => ["blocked", "unknown"].includes(check?.status))
+      .map((check) => check.detail) : []),
+  ].filter((message) => typeof message === "string" && message.trim());
+  displayNotices(byId("preflight-notices"), [...new Set(notices)]);
+  preflight.dataset.state = !allowed ? "blocked" : notices.length ? "unknown" : "ready";
+  setText(byId("preflight-status"), !allowed ? "請先調整" : notices.length ? "請確認提示" : "可送出");
+  byId("preflight-disable-pbr").hidden = allowed ||
+    entryMode() !== "image" || purpose() === "print" || !pbr.checked;
+}
+
+async function refreshPreflight() {
+  clearTimeout(resourceExpiry);
+  resourceRequest?.abort();
+  const request = new AbortController();
+  const query = resourceQuery();
+  resourceRequest = request;
+  const timeout = setTimeout(() => request.abort(), 8000);
+  resourceSnapshot = null;
+  preflight.dataset.state = "checking";
+  setText(byId("preflight-status"), "正在檢查");
+  byId("preflight-facts").hidden = true;
+  byId("preflight-disable-pbr").hidden = true;
+  displayNotices(byId("preflight-notices"), []);
+  syncActions();
+  try {
+    const result = await requestJson("preflight?" + query, { headers: sessionHeaders, signal: request.signal });
+    if (resourceRequest !== request) return null;
+    if (typeof result.allowed !== "boolean") throw Error("Invalid preflight response");
+    showResourceReport(result);
+    resourceSnapshot = { query, result, checkedAt: Date.now() };
+    syncActions();
+    if (!result.allowed) {
+      resourceExpiry = setTimeout(() => {
+        resourceSnapshot = null;
+        preflight.dataset.state = "unknown";
+        setText(byId("preflight-status"), "需重新檢查");
+        syncActions();
+      }, preflightMaxAge);
+    }
+    return result;
+  } catch {
+    if (resourceRequest !== request) return null;
+    preflight.dataset.state = "unknown";
+    setText(byId("preflight-status"), "暫時無法檢查");
+    displayNotices(byId("preflight-notices"), ["送出時會由 Colab 再檢查資源。"]);
+    syncActions();
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+byId("preflight-refresh").addEventListener("click", refreshPreflight);
+byId("preflight-disable-pbr").addEventListener("click", () => {
+  pbr.checked = false;
+  syncControls();
+  byId("preflight-refresh").focus();
+  void refreshPreflight();
+});
+
 function actionText(completed = false) {
   if (entryMode() === "repair") {
     if (repairProvider.value === "openai") return "使用 GPT-6.2 Sol 修復";
@@ -325,6 +444,7 @@ function syncControls() {
   setText(byId("model-help"), isRepair ? "接受已有骨架或動畫的 GLB。修補可安全處理的小破孔和異常三角面，結果另存。" : "請選擇未綁骨的角色 GLB。");
   byId("repair-settings").hidden = !isRepair;
   byId("purpose-field").hidden = !isImage;
+  byId("preset-field").hidden = !isImage;
   byId("steps-field").hidden = !isImage;
   byId("shape-fields").hidden = !isImage;
   byId("animation-fields").hidden = !animation;
@@ -341,6 +461,7 @@ function syncControls() {
   repairProvider.disabled = busy || !isRepair;
   repairSelected.disabled = busy;
   byId("purpose-field").disabled = busy || !isImage;
+  preset.disabled = busy || !isImage;
   steps.disabled = busy || !isImage;
   byId("octree").disabled = busy || !isImage;
   byId("seed").disabled = busy || !isImage;
@@ -358,6 +479,7 @@ function syncControls() {
   if (quadruped && motion.value === "greeting") motion.value = "idle";
   if (quadruped) rigType.setAttribute("aria-describedby", "rig-type-hint");
   else rigType.removeAttribute("aria-describedby");
+  syncActions();
 }
 
 function syncRepairProvider() {
@@ -372,6 +494,15 @@ function syncRepairProvider() {
 }
 
 form.addEventListener("change", (event) => {
+  if (event.target === preset) {
+    const anime = preset.value === "anime";
+    if (anime) {
+      byId("octree").value = "384";
+      byId("paint-faces").value = "100000";
+      byId("matte").checked = true;
+    }
+    byId("preset-help").hidden = !anime;
+  }
   if (event.target === repairProvider) {
     syncRepairProvider();
     if (!busy) setText(generate, actionText());
@@ -379,6 +510,7 @@ form.addEventListener("change", (event) => {
   if (["entry_mode", "purpose", "rig_type", "pbr"].includes(event.target.name)) {
     syncControls();
     if (!busy) setText(generate, actionText());
+    if (event.target.name !== "rig_type") void refreshPreflight();
     if (event.target.name !== "entry_mode" || busy) return;
     readModel();
     if (!activePreview && byId("downloads").hidden) {
@@ -416,6 +548,7 @@ function setBusy(value, buttonText) {
 function setProgress(label, value) {
   byId("job-progress").hidden = false;
   setText(byId("job-stage"), label);
+  if (resuming) setText(byId("resume-status"), label);
   const bar = byId("progress-bar");
   if (Number.isFinite(value)) {
     const percentage = Math.round(Math.max(0, Math.min(100, value)));
@@ -559,6 +692,7 @@ repairSelected.addEventListener("click", () => {
   const mode = byId("repair-mode");
   mode.checked = true;
   syncControls();
+  void refreshPreflight();
   readModel();
   setText(generate, actionText());
   setJobError("");
@@ -584,13 +718,7 @@ function renderRepairSummary(repair) {
   const warnings = byId("repair-warnings");
   const notices = Array.isArray(repair.warnings) ? repair.warnings.filter((warning) =>
     typeof warning === "string" && warning.trim()).slice(0, 3) : [];
-  warnings.replaceChildren();
-  for (const warning of notices) {
-    const item = document.createElement("li");
-    item.textContent = warning;
-    warnings.append(item);
-  }
-  warnings.hidden = !notices.length;
+  displayNotices(warnings, notices);
 
   const metrics = byId("repair-metrics");
   const labels = {
@@ -618,8 +746,67 @@ function renderRepairSummary(repair) {
   metrics.hidden = !metrics.childElementCount;
 }
 
+function renderQualitySummary(quality) {
+  const section = byId("quality-summary");
+  section.hidden = !quality;
+  byId("quality-jump").hidden = !quality;
+  if (!quality) return;
+  const statuses = { pass: "網格掃描通過", warning: "有項目待確認", incomplete: "部分檢查未完成" };
+  section.dataset.state = Object.hasOwn(statuses, quality.status) ? quality.status : "incomplete";
+  setText(byId("quality-status"), statuses[section.dataset.state]);
+  const detail = typeof quality.summary === "string" ? quality.summary.trim() : "";
+  setText(byId("quality-detail"), detail);
+  byId("quality-detail").hidden = !detail;
+  const notices = Array.isArray(quality.warnings) ?
+    quality.warnings.filter((item) => typeof item === "string" && item.trim()) : [];
+  displayNotices(byId("quality-warnings"), notices);
+
+  const metrics = byId("quality-metrics");
+  const labels = {
+    boundary_edges: "開放邊", nonmanifold_edges: "非流形邊", repairable_holes: "可修補破孔",
+    duplicate_triangles: "重複三角面", degenerate_triangles: "退化三角面",
+  };
+  metrics.replaceChildren();
+  for (const [key, label] of Object.entries(labels)) {
+    const count = quality.metrics?.[key];
+    if (!Number.isFinite(count)) continue;
+    const term = document.createElement("dt");
+    const value = document.createElement("dd");
+    const row = document.createElement("div");
+    term.textContent = label;
+    value.textContent = count.toLocaleString("zh-TW");
+    row.append(term, value);
+    metrics.append(row);
+  }
+  metrics.hidden = !metrics.childElementCount;
+
+  const views = byId("quality-views");
+  views.replaceChildren();
+  for (const view of Array.isArray(quality.views) ? quality.views : []) {
+    const url = safeFileUrl(view?.url);
+    const label = typeof view?.label === "string" && view.label.trim();
+    if (!url || !label || !["front", "side", "face"].includes(view.kind) || !/\.png$/i.test(url.pathname)) continue;
+    const link = document.createElement("a");
+    const image = document.createElement("img");
+    const caption = document.createElement("span");
+    link.href = url.href;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.dataset.kind = view.kind;
+    link.setAttribute("aria-label", "放大" + label + "（在新分頁開啟）");
+    image.src = url.href;
+    image.alt = "匯出模型的" + label;
+    image.loading = "lazy";
+    caption.textContent = label;
+    link.append(image, caption);
+    views.append(link);
+  }
+  views.hidden = !views.childElementCount;
+}
+
 function renderResults(job) {
   renderRepairSummary(job.mode === "repair" ? job.repair : null);
+  renderQualitySummary(job.quality);
   const files = [];
   const looping = job.looping !== false;
   for (const file of Array.isArray(job.files) ? job.files : []) {
@@ -685,6 +872,74 @@ function renderResults(job) {
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+const savedStages = {
+  input: "已儲存來源", shape: "已生成幾何", paint: "已生成貼圖", export: "已匯出檔案",
+};
+
+function savedTime(value) {
+  const timestamp = Number.isFinite(value) && value < 1e12 ? value * 1000 : value;
+  if (typeof timestamp !== "string" && !Number.isFinite(timestamp)) return "";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("zh-TW", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+async function refreshResumable() {
+  const version = ++resumeListRequest;
+  const region = byId("resumable");
+  const status = byId("resume-status");
+  try {
+    const response = await requestJson("resumable", {
+      headers: sessionHeaders, signal: AbortSignal.timeout(8000),
+    });
+    if (version !== resumeListRequest) return;
+    resumeList.replaceChildren();
+    for (const job of Array.isArray(response.jobs) ? response.jobs : []) {
+      if (!/^[a-f\d]{32}$/i.test(job?.id) || !Object.hasOwn(savedStages, job?.stage)) continue;
+      const item = document.createElement("li");
+      const label = document.createElement("div");
+      const name = document.createElement("strong");
+      const stage = document.createElement("span");
+      const button = document.createElement("button");
+      name.textContent = typeof job.name === "string" && job.name.trim() ? job.name : "生成工作";
+      const date = savedTime(job.updated_at);
+      stage.textContent = savedStages[job.stage] + (date ? " · " + date : "");
+      button.type = "button";
+      button.className = "quiet-button";
+      button.textContent = "繼續";
+      button.setAttribute("aria-label", "繼續 " + name.textContent);
+      button.addEventListener("click", () => resumeJob(job.id));
+      label.append(name, stage);
+      item.append(label, button);
+      resumeList.append(item);
+    }
+    status.hidden = !resuming;
+    region.hidden = !resumeList.childElementCount;
+  } catch {
+    if (version !== resumeListRequest) return;
+    region.hidden = false;
+    status.hidden = false;
+    setText(status, "暫時無法取得待續跑工作。");
+  }
+  syncActions();
+}
+
+byId("resume-refresh").addEventListener("click", () => {
+  setText(byId("resume-status"), "正在確認已儲存進度");
+  byId("resume-status").hidden = false;
+  void refreshResumable();
+});
+
+async function resumeJob(id) {
+  if (busy) return;
+  resuming = true;
+  byId("resume-status").hidden = false;
+  setBusy(true, "正在接續工作");
+  setProgress("讀取已儲存進度");
+  if (!activePreview) setPreviewMessage("正在接續工作", "完成後可在此預覽並下載檔案。");
+  await runJob("jobs/" + encodeURIComponent(id) + "/resume", { method: "POST", headers: sessionHeaders });
+}
+
 async function followJob(initialJob, isRepair) {
   let job = initialJob;
   let failedPolls = 0;
@@ -706,11 +961,12 @@ async function followJob(initialJob, isRepair) {
     while (!nextJob) {
       await delay(failedPolls ? 3500 : 1500);
       try {
-        nextJob = await requestJson("jobs/" + encodeURIComponent(job.id));
+        nextJob = await requestJson("jobs/" + encodeURIComponent(job.id), { signal: AbortSignal.timeout(10_000) });
         failedPolls = 0;
       } catch (error) {
         if ([401, 403, 404, 410].includes(error.status)) throw error;
         failedPolls += 1;
+        if (failedPolls >= 5) throw Error("Colab 連線中斷。重新開啟工作臺後，可從待續跑工作接續。");
         setProgress("Colab 連線暫時中斷，正在重新連線", job.progress);
         setText(generate, "正在重新連線");
       }
@@ -719,9 +975,43 @@ async function followJob(initialJob, isRepair) {
   }
 }
 
+async function runJob(path, options, isRepair = false) {
+  byId("result-link").hidden = true;
+  setJobError("");
+  let completed = false;
+  try {
+    const entered = await requestJson(path, options);
+    if (byId("connection").dataset.state !== "ready") {
+      setText(byId("connection-text"), "Colab 已連線");
+      byId("connection").dataset.state = "ready";
+    }
+    const result = await followJob(entered, isRepair);
+    setProgress(result.stage || (isRepair ? "修復完成" : "生成完成"), 100);
+    renderResults(result);
+    byId("result-link").hidden = false;
+    completed = true;
+    if (resuming) byId("results-title").focus();
+  } catch (error) {
+    byId("job-progress").hidden = true;
+    if (!activePreview) setPreviewMessage("工作未完成", "可調整來源或設定後再次送出。");
+    byId("result-link").hidden = byId("downloads").hidden;
+    setJobError(error.message);
+    if (resuming) {
+      setText(byId("resume-status"), error.message);
+      byId("resume-status").hidden = false;
+    }
+  } finally {
+    const keepResumeError = resuming && !completed;
+    resuming = false;
+    setBusy(false, actionText(completed));
+    await refreshResumable();
+    if (keepResumeError && !byId("resumable").hidden) byId("resume-status").hidden = false;
+  }
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (busy) return;
+  if (busy || hasResourceBlock()) return;
   const mode = entryMode();
   const isImage = mode === "image";
   const isRepair = mode === "repair";
@@ -747,6 +1037,12 @@ form.addEventListener("submit", async (event) => {
       return;
     }
   }
+  setBusy(true, "正在檢查資源");
+  const resources = await refreshPreflight();
+  if (resources?.allowed === false) {
+    setBusy(false, actionText());
+    return;
+  }
 
   const body = new FormData();
   if (source) {
@@ -766,6 +1062,7 @@ form.addEventListener("submit", async (event) => {
     body.append("motion", hasAnimation ? motion.value : "idle");
     body.append("hair", hasAnimation && template === "humanoid" ? byId("hair").value : "standard");
     if (isImage) {
+      body.append("preset", preset.value);
       body.append("steps", steps.value);
       body.append("octree", byId("octree").value);
       if (byId("seed").value) body.append("seed", byId("seed").value);
@@ -784,46 +1081,28 @@ form.addEventListener("submit", async (event) => {
     previewChoices.hidden = true;
     byId("downloads").hidden = true;
     renderRepairSummary(null);
+    renderQualitySummary(null);
     const message = isRepair ? "正在檢查模型" : isImage ? "正在生成模型" : "正在綁定骨架";
     setPreviewMessage(message, "完成後可在此預覽並下載檔案。");
   }
-  byId("result-link").hidden = true;
-  setJobError("");
   setProgress(source ? "正在送出模型" : isImage ? "正在上傳圖片" : "正在上傳 GLB");
   setBusy(true, source ? "正在送出" : "正在上傳");
-  let completed = false;
-  try {
-    const entered = await requestJson(isRepair ? "repairs" : "jobs", {
-      method: "POST",
-      headers: { "X-HY3D-Token": token },
-      body,
-    });
-    if (byId("connection").dataset.state !== "ready") {
-      setText(byId("connection-text"), "Colab 已連線");
-      byId("connection").dataset.state = "ready";
-    }
-    const result = await followJob(entered, isRepair);
-    setProgress(isRepair ? (result.stage || "修復完成") : "生成完成", 100);
-    renderResults(result);
-    byId("result-link").hidden = false;
-    completed = true;
-  } catch (error) {
-    byId("job-progress").hidden = true;
-    if (!activePreview) setPreviewMessage("工作未完成", "可調整來源或設定後再次送出。");
-    byId("result-link").hidden = byId("downloads").hidden;
-    setJobError(error.message);
-  } finally {
-    setBusy(false, actionText(completed));
-  }
+  await runJob(isRepair ? "repairs" : "jobs", { method: "POST", headers: sessionHeaders, body }, isRepair);
 });
 
 window.addEventListener("pagehide", () => {
+  resourceRequest?.abort();
   if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl);
 });
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted && !busy) readImage();
+  if (!event.persisted || busy) return;
+  readImage();
+  void refreshPreflight();
+  void refreshResumable();
 });
 
 syncControls();
 setText(generate, actionText());
 refreshHealth();
+void refreshPreflight();
+void refreshResumable();

@@ -92,7 +92,32 @@
         </div>
       </fieldset>
 
+      <section class="preflight" id="preflight" aria-labelledby="preflight-title" data-state="checking">
+        <div class="check-heading">
+          <h3 id="preflight-title">資源預檢</h3>
+          <span class="check-status" id="preflight-status" role="status">正在檢查</span>
+        </div>
+        <dl class="preflight-facts" id="preflight-facts" hidden>
+          <div><dt>可用顯存</dt><dd id="preflight-gpu"></dd></div>
+          <div><dt>Drive 可用空間</dt><dd id="preflight-drive"></dd></div>
+          <div><dt>預估需要</dt><dd id="preflight-space"></dd></div>
+        </dl>
+        <ul class="check-notices" id="preflight-notices" hidden></ul>
+        <div class="check-actions">
+          <button type="button" class="quiet-button" id="preflight-refresh">重新檢查</button>
+          <button type="button" class="quiet-button" id="preflight-disable-pbr" hidden>關閉 PBR 貼圖</button>
+        </div>
+      </section>
+
       <div class="form-section">
+        <div class="field" id="preset-field">
+          <label for="preset">生成預設</label>
+          <select id="preset" name="preset" aria-describedby="preset-help">
+            <option value="custom">自訂</option>
+            <option value="anime">動漫角色</option>
+          </select>
+          <p class="hint" id="preset-help" hidden>預設套用 384 網格、10 萬面與霧面校正，可再調整。</p>
+        </div>
         <div class="field" id="steps-field">
           <div class="field-heading">
             <label for="steps">推論步數</label>
@@ -198,9 +223,19 @@
         <h2 id="results-title" tabindex="-1">3D 預覽</h2>
         <div class="result-actions">
           <div class="preview-choices" id="preview-choices" role="group" aria-label="選擇預覽模型" hidden></div>
+          <a class="quiet-button" id="quality-jump" href="#quality-title" hidden>匯出檢查</a>
           <button class="quiet-button" type="button" id="repair-selected" hidden>修復此 GLB</button>
         </div>
       </div>
+
+      <section class="resumable" id="resumable" aria-labelledby="resume-title" hidden>
+        <div class="check-heading">
+          <h3 id="resume-title">待續跑工作</h3>
+          <button type="button" class="quiet-button" id="resume-refresh">重新整理</button>
+        </div>
+        <p class="hint" id="resume-status" role="status" hidden></p>
+        <ul class="resume-list" id="resume-list" aria-label="已儲存進度"></ul>
+      </section>
 
       <div class="preview-stage">
         <model-viewer id="viewer" alt="生成的 3D 模型" camera-controls
@@ -229,6 +264,17 @@
         <p class="hint" id="repair-summary-fallback" hidden></p>
         <ul class="repair-warnings" id="repair-warnings" aria-label="診斷注意事項" hidden></ul>
         <dl class="repair-metrics" id="repair-metrics" hidden></dl>
+      </section>
+
+      <section class="quality-summary" id="quality-summary" aria-labelledby="quality-title" hidden>
+        <div class="check-heading">
+          <h3 id="quality-title" tabindex="-1">匯出檢查</h3>
+          <span class="check-status" id="quality-status"></span>
+        </div>
+        <p id="quality-detail" hidden></p>
+        <ul class="check-notices" id="quality-warnings" hidden></ul>
+        <dl class="quality-metrics" id="quality-metrics" hidden></dl>
+        <div class="quality-views" id="quality-views" hidden></div>
       </section>
 
       <div class="downloads" id="downloads" hidden>

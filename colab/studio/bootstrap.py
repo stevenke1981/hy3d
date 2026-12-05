@@ -76,7 +76,9 @@ def openai_key() -> str:
         return ""
 
 
-def start_studio(work: Path, weights: Path, output: Path, port: int = 8237) -> subprocess.Popen:
+def start_studio(
+    work: Path, weights: Path, output: Path, port: int = 8237, *, drive_free_bytes: int | None = None,
+) -> subprocess.Popen:
     weights.mkdir(parents=True, exist_ok=True)
     print("準備 ComfyUI 與圖片去背環境", flush=True)
     _, python = install_comfy(work)
@@ -99,11 +101,14 @@ def start_studio(work: Path, weights: Path, output: Path, port: int = 8237) -> s
     if key:
         env["OPENAI_API_KEY"] = key
     with logfile.open("ab") as log:
-        process = subprocess.Popen([
+        args = [
             str(python), "-m", "studio.server", "--work", str(work),
             "--weights", str(weights), "--output", str(output),
             "--blender", str(blender), "--mask", str(mask), "--port", str(port),
-        ], cwd=ROOT, env=env,
+        ]
+        if drive_free_bytes is not None:
+            args.extend(("--drive-free-bytes", str(drive_free_bytes)))
+        process = subprocess.Popen(args, cwd=ROOT, env=env,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     endpoint = f"http://127.0.0.1:{port}/api/health"
     deadline = time.monotonic() + 65
