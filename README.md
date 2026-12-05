@@ -13,6 +13,7 @@ backend.
 | Goal | Start here |
 |---|---|
 | Generate a GLB from an image | [Quick Start](#quick-start-for-humans) |
+| Generate, rig, or repair GLBs in Google Colab | [HY3D Colab Workbench](https://github.com/stevenke1981/hy3d/blob/main/colab/README.md) |
 | Build or test the C++ project | [Developer Build](#developer-build) |
 | Create or verify a Windows release | [Windows Release](#windows-release) |
 | Continue implementation as an agent | [`AGENTS.md`](AGENTS.md), then [`todos.md`](todos.md) |
