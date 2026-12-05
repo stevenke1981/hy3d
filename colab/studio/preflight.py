@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,6 +13,8 @@ MIB = 1024**2
 PAINT_MIN_MIB = 21 * 1024
 OUTPUT_ESTIMATE = 384 * MIB
 COLAB_DRIVE = Path("/content/drive")
+DISCONNECTED = {errno.ENOTCONN, errno.ESTALE, errno.EIO}
+RECONNECT_DRIVE = "暫時無法讀寫 Drive。請重新掛載 Google Drive，再檢查資源或從已儲存的階段續跑。"
 
 
 def read_gpu() -> dict:
@@ -42,6 +45,11 @@ def drive_free(output: Path) -> int | None:
     return usage.free if 0 <= usage.free <= usage.total and usage.total else None
 
 
+def require_drive_mount(output: Path) -> None:
+    if output.is_absolute() and output.is_relative_to(COLAB_DRIVE) and not COLAB_DRIVE.is_mount():
+        raise OSError(errno.ENOTCONN, RECONNECT_DRIVE)
+
+
 def resources(
     models: list[ModelFile], weights: Path, output: Path, *, need_shape: bool, need_paint: bool,
     account_free_bytes: int | None = None,
@@ -53,16 +61,26 @@ def resources(
         groups.add("shape")
     if need_paint:
         groups.add("paint")
-    missing = sum(
-        model["bytes"] for model in models
-        if model["group"] in groups and not model_matches(weights / model["path"], model, verify=False)
-    )
-    mount_free = drive_free(output)
     is_colab_drive = output.is_absolute() and output.is_relative_to(COLAB_DRIVE)
+    mount_free, missing = None, None
+    try:
+        require_drive_mount(output)
+        mount_free = drive_free(output)
+        if is_colab_drive and mount_free is None:
+            raise OSError(errno.ENOTCONN, RECONNECT_DRIVE)
+        missing = sum(
+            model["bytes"] for model in models
+            if model["group"] in groups and not model_matches(weights / model["path"], model, verify=False)
+        )
+    except OSError as error:
+        if error.errno not in DISCONNECTED:
+            raise
+        mount_free = None
+
     free = account_free_bytes if is_colab_drive else mount_free
     if free is not None and mount_free is not None:
         free = min(free, mount_free)
-    required = missing + OUTPUT_ESTIMATE
+    required = missing + OUTPUT_ESTIMATE if missing is not None else None
     checks, blocking, warnings = [], [], []
 
     if groups:
@@ -77,7 +95,9 @@ def resources(
     else:
         gpu_gate = ("pass", "這些處理階段可在 CPU 上執行。")
 
-    if mount_free == 0:
+    if missing is None:
+        drive_gate = ("blocked", RECONNECT_DRIVE)
+    elif mount_free == 0:
         drive_gate = ("blocked", "Drive 掛載沒有可用的寫入空間。")
     elif is_colab_drive and account_free_bytes is None and mount_free is not None:
         drive_gate = (

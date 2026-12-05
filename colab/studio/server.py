@@ -35,7 +35,7 @@ from studio.checkpoints import Checkpoints
 from studio.export_check import inspect_exports
 from studio.matte import make_matte
 from studio.openai_repair import MODEL as OPENAI_MODEL, OpenAIRepairError, request_plan
-from studio.preflight import read_gpu, resources
+from studio.preflight import DISCONNECTED, RECONNECT_DRIVE, read_gpu, require_drive_mount, resources
 from weights import prepare_models
 
 LOG = logging.getLogger(__name__)
@@ -174,6 +174,7 @@ class Studio:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.worker = asyncio.Semaphore(1)
         self.inference: ort.InferenceSession | None = None
+        require_drive_mount(self.output)
         self.jobs_dir = self.work / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.output.mkdir(parents=True, exist_ok=True)
@@ -298,6 +299,7 @@ class Studio:
     async def resumable(self, request: web.Request) -> web.Response:
         if not self.has_token(request):
             raise web.HTTPForbidden()
+        require_drive_mount(self.output)
         jobs = []
         for record in await asyncio.to_thread(self.checkpoints.pending, limit=None):
             identifier = record["id"]
@@ -323,6 +325,7 @@ class Studio:
         identifier = request.match_info["job_id"]
         if not re.fullmatch(r"[0-9a-f]{32}", identifier):
             raise web.HTTPNotFound()
+        require_drive_mount(self.output)
         if (self.output / identifier).is_dir():
             return web.json_response({"error": "這件工作已完成，可在 Drive 取得匯出檔。"}, status=409)
         try:
@@ -385,7 +388,10 @@ class Studio:
                     LOG.info("Job %s could not continue: %s", job["id"], error)
                 else:
                     LOG.exception("Failed job %s", job["id"])
-                if job["mode"] == "repair":
+                if isinstance(error, OSError) and error.errno in DISCONNECTED:
+                    stage = "暫時無法連線至 Drive"
+                    message = RECONNECT_DRIVE
+                elif job["mode"] == "repair":
                     stage = "修復失敗"
                     message = "修復未完成。請查看筆記本中的錯誤紀錄。"
                 else:
@@ -483,6 +489,7 @@ class Studio:
         return geometry, reference
 
     def keep_stage(self, identifier, stage, attempt, directory, names):
+        require_drive_mount(self.output)
         if self.checkpoints.save(identifier, stage, {name: directory / name for name in names}):
             return directory
         saved = attempt / f"verified-{stage}"
@@ -637,6 +644,7 @@ class Studio:
     def publish(self, job, generated, targets, settings=None):
         identifier = job["id"]
         job.update(stage="存入 Google Drive", progress=95)
+        require_drive_mount(self.output)
         staging = self.output / (identifier + ".partial-" + uuid4().hex)
         staging.mkdir()
         destination = self.output / identifier
@@ -701,7 +709,13 @@ class Studio:
 def create_app(studio: Studio) -> web.Application:
     @web.middleware
     async def protect_headers(request, handler):
-        response = await handler(request)
+        try:
+            response = await handler(request)
+        except OSError as error:
+            if error.errno not in DISCONNECTED or not request.path.startswith("/api/"):
+                raise
+            LOG.warning("Drive unavailable for %s: %s", request.path, error)
+            response = web.json_response({"error": RECONNECT_DRIVE}, status=503)
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"

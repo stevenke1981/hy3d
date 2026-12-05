@@ -1,6 +1,7 @@
 """Exercise resource decisions without downloading weights or allocating a GPU."""
 
 from pathlib import Path
+import errno
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -51,7 +52,9 @@ class PreflightTests(unittest.TestCase):
                 "studio.preflight.read_gpu", return_value={
                     "name": "L4", "total_mib": 23034, "free_mib": 22000, "available": True,
                 },
-            ), patch("studio.preflight.drive_free", return_value=240 * 10**9):
+            ), patch.object(Path, "is_mount", return_value=True), patch(
+                "studio.preflight.drive_free", return_value=240 * 10**9,
+            ):
                 unknown = resources([model], root, root, need_shape=False, need_paint=True)
                 low = resources([model], root, root, need_shape=False, need_paint=True,
                                 account_free_bytes=15 * 10**9)
@@ -60,3 +63,15 @@ class PreflightTests(unittest.TestCase):
             self.assertTrue(unknown["warnings"])
             self.assertFalse(low["allowed"])
             self.assertEqual(low["drive"]["free_bytes"], 15 * 10**9)
+
+    def test_disconnected_colab_drive_blocks_even_with_an_account_estimate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch("studio.preflight.COLAB_DRIVE", root), patch.object(
+                Path, "is_mount", side_effect=OSError(errno.ENOTCONN, "disconnected"),
+            ), patch("studio.preflight.drive_free") as usage:
+                report = resources([], root, root, need_shape=False, need_paint=False, account_free_bytes=10**10)
+            self.assertFalse(report["allowed"])
+            self.assertIn("重新掛載", report["blocking"][0])
+            self.assertIsNone(report["drive"]["required_bytes"])
+            usage.assert_not_called()

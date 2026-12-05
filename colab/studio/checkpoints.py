@@ -256,7 +256,7 @@ class Checkpoints:
         try:
             files = _manifest(folder, names)["files"]
             return all(_record(folder / name, record["bytes"]) == record for name, record in files.items())
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return False
 
     def save(self, job_id: str, stage: str, files: dict[str, Path]) -> bool:
@@ -296,7 +296,7 @@ class Checkpoints:
         try:
             self.describe(job_id)
             _stat(job, stat.S_ISDIR)
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return False
         destination = destination.absolute()
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -323,7 +323,7 @@ class Checkpoints:
                 continue
             try:
                 metadata = self.describe(path.name)
-            except (OSError, ValueError):
+            except (FileNotFoundError, ValueError):
                 continue
             for stage in reversed(STAGES):
                 required = (metadata["input_name"],) if stage == "input" else ()
@@ -331,7 +331,7 @@ class Checkpoints:
                 for _, folder in self._editions(path, stage):
                     try:
                         snapshot = _manifest(folder, required)
-                    except (OSError, ValueError):
+                    except (FileNotFoundError, ValueError):
                         continue
                     break
                 if snapshot is not None:

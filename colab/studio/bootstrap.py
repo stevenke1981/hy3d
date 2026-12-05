@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from comfy_runtime import install_comfy, run_command
+from studio.preflight import require_drive_mount
 
 ROOT = Path(__file__).resolve().parents[1]
 BLENDER_NAME = "blender-5.2.1-linux-x64"
@@ -79,6 +80,7 @@ def openai_key() -> str:
 def start_studio(
     work: Path, weights: Path, output: Path, port: int = 8237, *, drive_free_bytes: int | None = None,
 ) -> subprocess.Popen:
+    require_drive_mount(output)
     weights.mkdir(parents=True, exist_ok=True)
     print("準備 ComfyUI 與圖片去背環境", flush=True)
     _, python = install_comfy(work)

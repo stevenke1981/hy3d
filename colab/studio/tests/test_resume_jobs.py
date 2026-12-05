@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from io import BytesIO
 import tempfile
 import unittest
@@ -52,7 +53,7 @@ class ResumeJobs(unittest.IsolatedAsyncioTestCase):
             (directory / "reference.png").write_bytes(payload)
 
         with patch.object(first, "require_resources"), patch.object(first, "generate_shape", side_effect=stage_shape):
-            with patch.object(first, "export_character", side_effect=ValueError("simulated interruption")):
+            with patch.object(first, "export_character", side_effect=OSError(errno.ENOTCONN, "disconnected")):
                 async with TestClient(TestServer(create_app(first))) as client:
                     form = FormData()
                     form.add_field("preset", "anime")
@@ -61,7 +62,9 @@ class ResumeJobs(unittest.IsolatedAsyncioTestCase):
                     response = await client.post("/api/jobs", data=form, headers={"X-HY3D-Token": first.token})
                     self.assertEqual(response.status, 202)
                     identifier = (await response.json())["id"]
-                    self.assertEqual((await self.final_state(client, identifier))["status"], "error")
+                    interrupted = await self.final_state(client, identifier)
+                    self.assertEqual(interrupted["status"], "error")
+                    self.assertIn("重新掛載", interrupted["error"])
 
         second = self.studio("fresh")
 
@@ -83,6 +86,10 @@ class ResumeJobs(unittest.IsolatedAsyncioTestCase):
                 async with TestClient(TestServer(create_app(second))) as client:
                     headers = {"X-HY3D-Token": second.token}
                     self.assertEqual((await client.get("/api/resumable")).status, 403)
+                    with patch.object(second.checkpoints, "describe", side_effect=OSError(errno.ENOTCONN, "disconnected")):
+                        offline = await client.get("/api/resumable", headers=headers)
+                        self.assertEqual(offline.status, 503)
+                        self.assertIn("重新掛載", (await offline.json())["error"])
                     jobs = await (await client.get("/api/resumable", headers=headers)).json()
                     self.assertEqual([(j["id"], j["stage"], j["preset"]) for j in jobs["jobs"]],
                                      [(identifier, "shape", "anime")])

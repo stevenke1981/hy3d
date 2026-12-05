@@ -915,11 +915,12 @@ async function refreshResumable() {
     }
     status.hidden = !resuming;
     region.hidden = !resumeList.childElementCount;
-  } catch {
+  } catch (error) {
     if (version !== resumeListRequest) return;
+    resumeList.replaceChildren();
     region.hidden = false;
     status.hidden = false;
-    setText(status, "暫時無法取得待續跑工作。");
+    setText(status, error?.message || "暫時無法取得待續跑工作。");
   }
   syncActions();
 }
